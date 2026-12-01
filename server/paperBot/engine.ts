@@ -30,6 +30,11 @@ import {
   normalizeCandleTf,
   type OhlcSeries,
 } from "./marketData";
+import {
+  isVerbosePaperLog,
+  paperLogChanged,
+  resetPaperLogState,
+} from "./logPolicy";
 import { notifyPaperBotEvent } from "./notify";
 import { getUsSession } from "./session";
 import {
@@ -139,12 +144,54 @@ async function logPipeline(
   message: string,
   detail?: Record<string, unknown>,
 ) {
+  // Progress rows only; the events they lead to are logged on their own.
+  if (!isVerbosePaperLog()) return;
   await insertPaperLog({
     botId: bot.id,
     userId: bot.userId,
     eventType: "pipeline",
     message: `[${stage}] ${message}`,
     detail: { stage, ...(detail || {}) },
+  });
+}
+
+/** Stores a `signal` row when the state for this symbol changes, not on every tick. */
+async function logSignal(
+  bot: PaperBot,
+  symbol: string,
+  state: string,
+  message: string,
+  detail?: Record<string, unknown> | null,
+) {
+  if (!paperLogChanged(`${bot.id}:${symbol}:signal`, state)) return;
+  // A new signal starts a new story: let its block reason be logged again.
+  resetPaperLogState(`${bot.id}:${symbol}:blocked`);
+  await insertPaperLog({
+    botId: bot.id,
+    userId: bot.userId,
+    eventType: "signal",
+    symbol,
+    message,
+    detail,
+  });
+}
+
+/** Stores a `blocked` row once per reason instead of repeating it every tick. */
+async function logBlocked(
+  bot: PaperBot,
+  symbol: string,
+  message: string,
+  detail?: Record<string, unknown> | null,
+  kind: "blocked" | "nodata" = "blocked",
+) {
+  if (!paperLogChanged(`${bot.id}:${symbol}:${kind}`, message)) return;
+  await insertPaperLog({
+    botId: bot.id,
+    userId: bot.userId,
+    eventType: "blocked",
+    symbol,
+    message,
+    detail,
   });
 }
 
@@ -220,13 +267,9 @@ async function openLong(input: {
     equity * (bot.risk.maxPositionPct / 100),
   );
   if (budget < 1) {
-    await insertPaperLog({
-      botId: bot.id,
-      userId: bot.userId,
-      eventType: "blocked",
-      symbol,
-      message: `Príliš malý budget na nákup ${symbol}`,
-      detail: { budget, cash: bot.cash },
+    await logBlocked(bot, symbol, `Príliš malý budget na nákup ${symbol}`, {
+      budget,
+      cash: bot.cash,
     });
     return { cash: bot.cash, opened: false };
   }
@@ -444,18 +487,20 @@ async function tickPaperBotInner(
 
   const candleTf = normalizeCandleTf(working.candleTf);
   const tfQ = candleTfQuery(candleTf);
-  await insertPaperLog({
-    botId: working.id,
-    userId: working.userId,
-    eventType: "tick",
-    message: `Tick začal (${working.strategyId}, TF ${candleTf}, AI ${working.aiInfluencePct}%)`,
-    detail: {
-      symbols: working.symbols,
-      cash: working.cash,
-      exits: working.exits,
-      candleTf,
-    },
-  });
+  if (isVerbosePaperLog()) {
+    await insertPaperLog({
+      botId: working.id,
+      userId: working.userId,
+      eventType: "tick",
+      message: `Tick začal (${working.strategyId}, TF ${candleTf}, AI ${working.aiInfluencePct}%)`,
+      detail: {
+        symbols: working.symbols,
+        cash: working.cash,
+        exits: working.exits,
+        candleTf,
+      },
+    });
+  }
   await logPipeline(
     working,
     "INGEST",
@@ -477,16 +522,20 @@ async function tickPaperBotInner(
         if (livePx != null) mark = livePx;
       }
       if (mark != null) prices.set(symbol, mark);
+      resetPaperLogState(`${working.id}:${symbol}:error`);
     } catch (err) {
       errors += 1;
-      await insertPaperLog({
-        botId: working.id,
-        userId: working.userId,
-        eventType: "error",
-        symbol,
-        message: `Chyba dát pre ${symbol}`,
-        detail: { error: String(err) },
-      });
+      // The same failure repeats every tick until the data source recovers.
+      if (paperLogChanged(`${working.id}:${symbol}:error`, String(err))) {
+        await insertPaperLog({
+          botId: working.id,
+          userId: working.userId,
+          eventType: "error",
+          symbol,
+          message: `Chyba dát pre ${symbol}`,
+          detail: { error: String(err) },
+        });
+      }
     }
   }
   await logPipeline(working, "DEDUP", `Pripravené ${prices.size} tickerov`);
@@ -513,23 +562,34 @@ async function tickPaperBotInner(
       market,
     });
     aiVerdicts = ai.verdicts;
-    await insertPaperLog({
-      botId: working.id,
-      userId: working.userId,
-      eventType: "ai",
-      message: ai.error
-        ? `AI vrstva zlyhala — fallback na quant (${ai.error})`
-        : ai.cached
-          ? `AI cache hit — ${ai.verdicts.size} tickerov (TTL ${ai.cacheTtlSec ?? 600}s, news=${ai.newsCount})`
-          : `AI verdicts pre ${ai.verdicts.size} tickerov (news=${ai.newsCount})`,
-      detail: {
-        model: ai.model,
-        error: ai.error,
-        cached: !!ai.cached,
-        cacheTtlSec: ai.cacheTtlSec ?? null,
-        verdicts: Array.from(ai.verdicts.values()),
-      },
-    });
+    // Fresh verdicts are an event; cache hits and a repeating failure are not.
+    const aiErrorKey = `${working.id}:ai-error`;
+    let logAi: boolean;
+    if (ai.error) {
+      logAi = paperLogChanged(aiErrorKey, ai.error);
+    } else {
+      resetPaperLogState(aiErrorKey);
+      logAi = !ai.cached || isVerbosePaperLog();
+    }
+    if (logAi) {
+      await insertPaperLog({
+        botId: working.id,
+        userId: working.userId,
+        eventType: "ai",
+        message: ai.error
+          ? `AI vrstva zlyhala — fallback na quant (${ai.error})`
+          : ai.cached
+            ? `AI cache hit — ${ai.verdicts.size} tickerov (TTL ${ai.cacheTtlSec ?? 600}s, news=${ai.newsCount})`
+            : `AI verdicts pre ${ai.verdicts.size} tickerov (news=${ai.newsCount})`,
+        detail: {
+          model: ai.model,
+          error: ai.error,
+          cached: !!ai.cached,
+          cacheTtlSec: ai.cacheTtlSec ?? null,
+          verdicts: Array.from(ai.verdicts.values()),
+        },
+      });
+    }
   }
 
   let positions = await listPositions(working.id, working.userId);
@@ -597,14 +657,13 @@ async function tickPaperBotInner(
       ohlc.lows,
       ohlc.volumes,
     );
-    await insertPaperLog({
-      botId: working.id,
-      userId: working.userId,
-      eventType: "signal",
-      symbol: pos.symbol,
-      message: `Signal ${signal.action} (open pos) — ${signal.reason}`,
-      detail: signal,
-    });
+    await logSignal(
+      working,
+      pos.symbol,
+      `pos:${signal.action}`,
+      `Signal ${signal.action} (open pos) — ${signal.reason}`,
+      signal,
+    );
     if (signal.action === "SELL") {
       const held = barsHeldSince(pos.openedAt, working.candleTf);
       const gate = allowStrategySell({
@@ -614,20 +673,18 @@ async function tickPaperBotInner(
         exits: working.exits,
       });
       if (!gate.allow) {
-        await insertPaperLog({
-          botId: working.id,
-          userId: working.userId,
-          eventType: "blocked",
-          symbol: pos.symbol,
-          message: gate.blockReason || "Strategy SELL odložený",
-          detail: {
+        await logBlocked(
+          working,
+          pos.symbol,
+          gate.blockReason || "Strategy SELL odložený",
+          {
             signal,
             barsHeld: held,
             minHoldBars: working.exits.minHoldBars,
             minProfitPctForStrategySell:
               working.exits.minProfitPctForStrategySell,
           },
-        });
+        );
         continue;
       }
       await logPipeline(working, "EXEC", `Close ${pos.symbol}: ${signal.reason}`);
@@ -656,16 +713,17 @@ async function tickPaperBotInner(
     const ohlc = ohlcBySymbol.get(symbol);
     const price = prices.get(symbol);
     if (price == null || !ohlc || ohlc.closes.length < tfQ.minBars) {
-      await insertPaperLog({
-        botId: working.id,
-        userId: working.userId,
-        eventType: "blocked",
+      await logBlocked(
+        working,
         symbol,
-        message: `Preskočené ${symbol} — málo dát`,
-      });
+        `Preskočené ${symbol} — málo dát`,
+        null,
+        "nodata",
+      );
       blocked += 1;
       continue;
     }
+    resetPaperLogState(`${working.id}:${symbol}:nodata`);
 
     const quant = evaluateStrategy(
       working,
@@ -681,25 +739,17 @@ async function tickPaperBotInner(
       minConfidence: working.aiMinConfidence,
     });
 
-    await insertPaperLog({
-      botId: working.id,
-      userId: working.userId,
-      eventType: "signal",
+    await logSignal(
+      working,
       symbol,
-      message: `Signal ${nudged.action} — ${nudged.reason}`,
-      detail: nudged,
-    });
+      `entry:${nudged.action}`,
+      `Signal ${nudged.action} — ${nudged.reason}`,
+      nudged,
+    );
 
     if (nudged.aiBlocked || (nudged.aiApplied && nudged.action === "HOLD" && quant.action === "BUY")) {
       blocked += 1;
-      await insertPaperLog({
-        botId: working.id,
-        userId: working.userId,
-        eventType: "blocked",
-        symbol,
-        message: nudged.reason,
-        detail: nudged,
-      });
+      await logBlocked(working, symbol, nudged.reason, nudged);
       continue;
     }
 
@@ -709,13 +759,9 @@ async function tickPaperBotInner(
     if (blockReason) {
       blocked += 1;
       await logPipeline(working, "RISK", blockReason, { symbol });
-      await insertPaperLog({
-        botId: working.id,
-        userId: working.userId,
-        eventType: "blocked",
-        symbol,
-        message: blockReason,
-        detail: { equity, openPositions: positions.length },
+      await logBlocked(working, symbol, blockReason, {
+        equity,
+        openPositions: positions.length,
       });
       continue;
     }
@@ -755,13 +801,16 @@ async function tickPaperBotInner(
   });
   await insertEquityTick(working.id, equity, working.cash);
 
-  await insertPaperLog({
-    botId: working.id,
-    userId: working.userId,
-    eventType: "tick",
-    message: `Tick hotový — equity ${equity}, opens=${opens}, closes=${closes}, blocked=${blocked}`,
-    detail: { equity, cash: working.cash, opens, closes, blocked, errors },
-  });
+  // A summary row only for ticks that traded.
+  if (opens > 0 || closes > 0 || isVerbosePaperLog()) {
+    await insertPaperLog({
+      botId: working.id,
+      userId: working.userId,
+      eventType: "tick",
+      message: `Tick hotový — equity ${equity}, opens=${opens}, closes=${closes}, blocked=${blocked}`,
+      detail: { equity, cash: working.cash, opens, closes, blocked, errors },
+    });
+  }
 
   return {
     botId: working.id,
