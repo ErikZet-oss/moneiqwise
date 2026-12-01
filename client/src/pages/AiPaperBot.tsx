@@ -1088,6 +1088,7 @@ function AiPaperBotInner({ embedded = false }: { embedded?: boolean }) {
     smtpConfigured?: boolean;
     session?: string;
     tickMs?: number;
+    paused?: boolean;
     defaultCustomStrategy?: CustomStrategyDef;
   }>({
     queryKey: ["/api/paper-bots/strategies"],
@@ -2000,9 +2001,11 @@ function AiPaperBotInner({ embedded = false }: { embedded?: boolean }) {
                   {strategiesPayload.session && strategiesPayload.tickMs
                     ? " · "
                     : null}
-                  {strategiesPayload.tickMs
-                    ? `tick ${Math.round(strategiesPayload.tickMs / 1000)}s`
-                    : null}
+                  {strategiesPayload.paused
+                    ? "pauza (burza zatvorená)"
+                    : strategiesPayload.tickMs
+                      ? `tick ${Math.round(strategiesPayload.tickMs / 1000)}s`
+                      : null}
                 </div>
               )}
             </div>

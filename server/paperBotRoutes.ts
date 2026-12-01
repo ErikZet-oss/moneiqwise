@@ -24,7 +24,7 @@ import { runPaperBacktest } from "./paperBot/backtest";
 import { DEFAULT_CUSTOM_STRATEGY, parseCustomStrategy } from "./paperBot/customStrategy";
 import { isSmtpConfigured } from "./aiBot/mailer";
 import { storage } from "./storage";
-import { getUsSession, getPaperBotTickMs } from "./paperBot/session";
+import { getUsSession, getPaperBotTickMs, isPaperBotPaused } from "./paperBot/session";
 import { normalizeCandleTf } from "./paperBot/marketData";
 
 type AuthReq = {
@@ -126,6 +126,7 @@ export function registerPaperBotRoutes(app: Express, isAuthenticated: any) {
       smtpConfigured: isSmtpConfigured(),
       session: getUsSession(),
       tickMs: getPaperBotTickMs(),
+      paused: isPaperBotPaused(),
     });
   });
 
@@ -295,7 +296,7 @@ export function registerPaperBotRoutes(app: Express, isAuthenticated: any) {
       try {
         const userId = requireUserId(req, res);
         if (!userId) return;
-        const result = await runPaperBotSchedulerTick();
+        const result = await runPaperBotSchedulerTick({ force: true });
         res.json(result);
       } catch (error) {
         console.error("paper-bots scheduler:", error);
