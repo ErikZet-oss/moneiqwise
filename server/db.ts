@@ -10,4 +10,11 @@ if (!process.env.DATABASE_URL) {
 }
 
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+
+// The server can drop idle connections (restart, maintenance, scale-to-zero).
+// Without a listener that 'error' event is unhandled and kills the process.
+pool.on("error", (err) => {
+  console.error("[db] idle connection dropped:", err.message);
+});
+
 export const db = drizzle({ client: pool, schema });
